@@ -199,7 +199,18 @@ export function createXmppClient(): XmppClientInstance {
 
         xmpp = newClient;
         setStatus("connecting");
-        await newClient.start();
+        // [PATCH] @xmpp/client's start() never settles when SASL auth fails:
+        // the stream stays "open" after <failure/> and start() neither
+        // resolves nor rejects. Awaiting it directly hangs the reconnect
+        // loop, so race a 20s timeout and let the failure path run.
+        const retryStart = newClient.start();
+        retryStart.catch(() => { /* handled via race */ });
+        await Promise.race([
+          retryStart,
+          new Promise((_resolve, reject) =>
+            setTimeout(() => reject(new Error("reconnect timeout after 20s (SASL auth may be failing)")), 20_000),
+          ),
+        ]);
       } catch (err) {
         // Surface the error so the bridge can log it
         for (const handler of errorHandlers) {
@@ -309,8 +320,21 @@ export function createXmppClient(): XmppClientInstance {
 
       setStatus("connecting");
       try {
-        await xmpp.start();
+        // [PATCH] @xmpp/client's start() never settles when SASL auth fails:
+        // the stream stays "open" after <failure/> and start() neither
+        // resolves nor rejects. Awaiting it directly hangs the host process
+        // (pi's onSessionStart) forever, so race a 20s timeout and let the
+        // failure path (reconnect loop) run instead.
+        const startPromise = xmpp.start();
+        startPromise.catch(() => { /* handled via race */ });
+        await Promise.race([
+          startPromise,
+          new Promise((_resolve, reject) =>
+            setTimeout(() => reject(new Error("connect timeout after 20s (SASL auth may be failing)")), 20_000),
+          ),
+        ]);
       } catch (error) {
+        try { await xmpp.stop(); } catch { /* ignore */ }
         setStatus("offline");
         // If the initial connection fails, start reconnection loop
         if (!explicitDisconnect) {
