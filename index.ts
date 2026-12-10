@@ -19,6 +19,9 @@ import * as XmppApi from "./lib/xmpp-api.ts";
 import type { XmppConnectionStatus, ChatState } from "./lib/xmpp-api.ts";
 import { Type } from "@sinclair/typebox";
 import * as Updates from "./api/updates.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 // ── Text Templates ──
 // prompts → returned as tool results, become LLM context
@@ -62,6 +65,9 @@ function createXmppClientManager(
   // Track real JIDs of room occupants from MUC presence (XEP-0045):
   // account → Map<roomJid, Map<nick, realJid>>
   const roomOccupantRealJids = new Map<string, Map<string, Map<string, string>>>();
+  // PATCH 0005a: track per-occupant presence details per account:
+  // account → Map<roomJid, Map<nick, {show, status, at}>>
+  const occupantDetails = new Map<string, Map<string, Map<string, { show: string; status: string; at: number }>>>();
   // Track recently sent message bodies per account to suppress groupchat echoes
   const sentMessageBodies = new Map<string, Set<string>>();
   const MAX_SENT_BODIES = 50;
@@ -131,11 +137,34 @@ function createXmppClientManager(
         }
       }
 
-      // Track MUC presence for occupant counting and real JID extraction
+      // Track MUC presence for occupant counting, real JID extraction, and
+      // presence details (show/status for /xmpp-who) — PATCH 0005a
       if (stanza.name === "presence" && stanza.attrs.from) {
         const fromBare = Routing.getBareJid(stanza.attrs.from);
         if (rooms.has(fromBare)) {
           const nick = Routing.extractMucNick(stanza.attrs.from);
+          // PATCH 0005a: track per-occupant show/status so /xmpp-who can report
+          // who is in the room and in what state (without a TUI or a second client).
+          const details = occupantDetails.get(name)?.get(fromBare);
+          if (details) {
+            if (stanza.attrs.type === "unavailable") {
+              details.delete(nick);
+            } else {
+              const isEl = (c: unknown): c is XmppApi.XmppStanza =>
+                typeof c === "object" && c !== null && (c as XmppApi.XmppStanza).name !== undefined;
+              const textOf = (el: XmppApi.XmppStanza) =>
+                ((el.children ?? []).find((c) => typeof c === "string") as string | undefined) ?? "";
+              const showEl = (stanza.children ?? []).find((c) => isEl(c) && c.name === "show");
+              const statusEl = (stanza.children ?? []).find((c) => isEl(c) && c.name === "status");
+              const prev = details.get(nick) ?? { show: "", status: "", at: 0 };
+              details.set(nick, {
+                show: (showEl ? textOf(showEl) : prev.show) || "",
+                status: (statusEl ? textOf(statusEl) : prev.status) || "",
+                at: Date.now(),
+              });
+            }
+            persistOccupantDetails(name);
+          }
           if (stanza.attrs.type === "unavailable") {
             rooms.get(fromBare)!.delete(stanza.attrs.from);
             // Also clean up real JID tracking
@@ -246,6 +275,13 @@ function createXmppClientManager(
     if (!joinedRooms.get(name)!.has(room)) {
       joinedRooms.get(name)!.set(room, new Set());
     }
+    // PATCH 0005a: initialize presence-details tracking for this room
+    if (!occupantDetails.has(name)) {
+      occupantDetails.set(name, new Map());
+    }
+    if (!occupantDetails.get(name)!.has(room)) {
+      occupantDetails.get(name)!.set(room, new Map());
+    }
   }
 
   function leaveRoomOnAccount(name: string, room: string): void {
@@ -253,6 +289,8 @@ function createXmppClientManager(
     // Clean up occupant tracking
     joinedRooms.get(name)?.delete(room);
     roomOccupantRealJids.get(name)?.delete(room);
+    // PATCH 0005a: clean up presence-details tracking
+    occupantDetails.get(name)?.delete(room);
   }
 
   function sendPresenceOnAccount(name: string, options?: { show?: string; status?: string; type?: string; to?: string }): void {
@@ -287,6 +325,51 @@ function createXmppClientManager(
       result.push({ room, occupants: occupants.size });
     }
     return result;
+  }
+
+  // PATCH 0005a
+  function getOccupantDetails(
+    name: string,
+    roomJid?: string,
+  ): Array<{ room: string; occupants: Array<{ nick: string; show: string; status: string; at: number }> }> {
+    const rooms = occupantDetails.get(name);
+    if (!rooms) return [];
+    const result: Array<{ room: string; occupants: Array<{ nick: string; show: string; status: string; at: number }> }> = [];
+    for (const [room, occupants] of rooms) {
+      if (roomJid && room !== roomJid) continue;
+      const list = [...occupants.entries()]
+        .map(([nick, d]) => ({ nick, ...d }))
+        .sort((a, b) => a.nick.localeCompare(b.nick));
+      result.push({ room, occupants: list });
+    }
+    return result;
+  }
+
+  // PATCH 0005a: best-effort dump of the occupant roster so out-of-process readers
+  // (the agent itself, monitors, scripts) can see who is in the room and in what
+  // state without a TUI or a second XMPP client.
+  // Format: ~/.pi/agent/tmp/xmpp/occupants-<account>.json
+  function persistOccupantDetails(name: string): void {
+    try {
+      const base = join(homedir(), ".pi", "agent", "tmp", "xmpp");
+      mkdirSync(base, { recursive: true });
+      const rooms = occupantDetails.get(name);
+      const payload = {
+        account: name,
+        at: Date.now(),
+        rooms: rooms
+          ? [...rooms.entries()].map(([room, occ]) => ({
+              room,
+              occupants: [...occ.entries()]
+                .map(([nick, d]) => ({ nick, ...d }))
+                .sort((a, b) => a.nick.localeCompare(b.nick)),
+            }))
+          : [],
+      };
+      writeFileSync(join(base, `occupants-${name}.json`), JSON.stringify(payload, null, 2));
+    } catch {
+      /* best-effort only — never break the presence path on disk errors */
+    }
   }
 
   function getStatusDetail(name: string): { jid?: string; status: XmppConnectionStatus; rooms: Array<{ room: string; occupants: number }> } {
@@ -330,6 +413,7 @@ function createXmppClientManager(
     sendPresenceToAll,
     getClientForTurn,
     getJoinedRooms,
+    getOccupantDetails,
     getStatusDetail,
     getSentMessageBodies,
     getRoomOccupantRealJid,
@@ -801,6 +885,7 @@ export default function (pi: Pi.ExtensionAPI) {
     getClientStatus: clientManager.getClientStatus,
     getConnectedStatuses: clientManager.getConnectedStatuses,
     getJoinedRooms: clientManager.getJoinedRooms,
+    getOccupantDetails: clientManager.getOccupantDetails,
     getStatusDetail: clientManager.getStatusDetail,
     joinRoomOnAccount: clientManager.joinRoomOnAccount,
     leaveRoomOnAccount: clientManager.leaveRoomOnAccount,
