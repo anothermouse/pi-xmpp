@@ -398,8 +398,16 @@ export function createXmppClient(): XmppClientInstance {
     },
 
     joinRoom(roomJid: string, nickname: string): void {
-      const fullRoomJid = `${roomJid}/${nickname}`;
-      this.sendPresence({ to: fullRoomJid });
+      // XEP-0045: join MUST carry <x xmlns="http://jabber.org/protocol/muc"/>
+      // (Prosody 13's new MUC rejects/half-accepts joins without it)
+      if (!xmpp) return;
+      xmpp
+        .send(
+          xml("presence", { to: `${roomJid}/${nickname}` }, [
+            xml("x", { xmlns: "http://jabber.org/protocol/muc" }),
+          ]),
+        )
+        .catch(() => {});
     },
 
     leaveRoom(roomJid: string): void {
