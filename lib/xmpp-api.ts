@@ -397,7 +397,12 @@ export function createXmppClient(): XmppClientInstance {
       // XEP-0085: Hint that we're actively sending
       msgChildren.push(xml("active", { xmlns: NS_CHAT_STATES }));
 
-      const attrs: Record<string, string> = { to };
+      const attrs: Record<string, string> = { to, id: crypto.randomUUID() };
+      // PATCH 0009: stanza id is REQUIRED when the message carries a XEP-198
+      // <request> (receipts) — modern gajim's receipts module raises
+      // ValueError on receipt requests without an id and the exception
+      // aborts message display (root cause of 'messages from conductor
+      // never appear in gajim since the Dec 2026 client upgrade').
       if (options?.type) attrs.type = options.type;
 
       await this.send(xml("message", attrs, ...msgChildren));
