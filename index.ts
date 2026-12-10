@@ -180,10 +180,23 @@ function createXmppClientManager(
 
     await client.connect(connectConfig);
 
-    // Auto-join room — use joinRoomOnAccount to initialize occupant tracking
+    // Auto-join room — use joinRoomOnAccount to initialize occupant tracking.
+    // NOTE (patch 2026-12-08): wait until the session is authenticated/bound
+    // (status "online") before joining — presence sent right after start()
+    // is silently dropped by the server, so auto-join previously never worked.
     if (config.roomJid) {
       const nick = config.jid?.split("@")[0] ?? "pi";
-      joinRoomOnAccount(name, config.roomJid, nick);
+      const joinWhenOnline = async () => {
+        for (let i = 0; i < 50; i++) {
+          if (client.status === "online") {
+            joinRoomOnAccount(name, config.roomJid, nick);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        console.error(`[pi-xmpp] auto-join skipped for ${name}: session never reached online`);
+      };
+      joinWhenOnline().catch(() => {});
     }
   }
 
