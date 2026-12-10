@@ -267,7 +267,9 @@ function createXmppClientManager(
   }
 
   function joinRoomOnAccount(name: string, room: string, nick: string): void {
-    clients.get(name)?.client.joinRoom(room, nick);
+    const entry = clients.get(name);
+    if (!entry) return;
+    entry.client.joinRoom(room, nick);
     // Initialize occupant tracking for this room
     if (!joinedRooms.has(name)) {
       joinedRooms.set(name, new Map());
@@ -282,6 +284,19 @@ function createXmppClientManager(
     if (!occupantDetails.get(name)!.has(room)) {
       occupantDetails.get(name)!.set(room, new Map());
     }
+    // PATCH 0008 (v2): announce "Joined at" as IN-ROOM presence, not c2s presence.
+    // MUC-scoped presence (to roomJid/nick) is the only presence that Prosody
+    // broadcasts to the room; c2s presence changes the bare JID's status but is
+    // invisible to other room occupants (and to clients showing the room roster).
+    // Verified in production on conductor@robots.local, 2026-12-10:
+    //   v1 (c2s show/status)  → never visible in gajim's room roster
+    //   v2 (MUC-scoped)       → visible immediately after join
+    const ts = new Date().toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+    sendPresenceOnAccount(name, {
+      to: `${room}/${nick}`,
+      show: "chat",
+      status: `Joined at: ${ts}`,
+    });
   }
 
   function leaveRoomOnAccount(name: string, room: string): void {
