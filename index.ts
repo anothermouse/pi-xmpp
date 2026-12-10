@@ -145,17 +145,21 @@ function createXmppClientManager(
           const nick = Routing.extractMucNick(stanza.attrs.from);
           // PATCH 0005a: track per-occupant show/status so /xmpp-who can report
           // who is in the room and in what state (without a TUI or a second client).
-          const details = occupantDetails.get(name)?.get(fromBare);
-          if (details) {
+          const details = nick ? occupantDetails.get(name)?.get(fromBare) : undefined;
+          if (details && nick) {
             if (stanza.attrs.type === "unavailable") {
               details.delete(nick);
             } else {
-              const isEl = (c: unknown): c is XmppApi.XmppStanza =>
-                typeof c === "object" && c !== null && (c as XmppApi.XmppStanza).name !== undefined;
-              const textOf = (el: XmppApi.XmppStanza) =>
-                ((el.children ?? []).find((c) => typeof c === "string") as string | undefined) ?? "";
-              const showEl = (stanza.children ?? []).find((c) => isEl(c) && c.name === "show");
-              const statusEl = (stanza.children ?? []).find((c) => isEl(c) && c.name === "status");
+              const textOf = (el: XmppApi.XmppStanza): string =>
+                (el.children ?? []).find((c): c is string => typeof c === "string") ?? "";
+              const showEl = (stanza.children ?? []).find(
+                (c): c is XmppApi.XmppStanza =>
+                  typeof c === "object" && c !== null && (c as XmppApi.XmppStanza).name === "show",
+              );
+              const statusEl = (stanza.children ?? []).find(
+                (c): c is XmppApi.XmppStanza =>
+                  typeof c === "object" && c !== null && (c as XmppApi.XmppStanza).name === "status",
+              );
               const prev = details.get(nick) ?? { show: "", status: "", at: 0 };
               details.set(nick, {
                 show: (showEl ? textOf(showEl) : prev.show) || "",
@@ -214,11 +218,12 @@ function createXmppClientManager(
     // (status "online") before joining — presence sent right after start()
     // is silently dropped by the server, so auto-join previously never worked.
     if (config.roomJid) {
+      const room = config.roomJid; // capture: narrowing does not survive into the closure below
       const nick = config.jid?.split("@")[0] ?? "pi";
       const joinWhenOnline = async () => {
         for (let i = 0; i < 50; i++) {
           if (client.status === "online") {
-            joinRoomOnAccount(name, config.roomJid, nick);
+            joinRoomOnAccount(name, room, nick);
             return;
           }
           await new Promise((r) => setTimeout(r, 300));
